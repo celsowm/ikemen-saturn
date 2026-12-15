@@ -27,7 +27,7 @@ on:
 env:
   # LibSaturn release tag or commit whose installed package this project builds
   # against. Bump together with LIBSATURN_MIN_VERSION in CMakeLists.txt.
-  LIBSATURN_REF: main
+  LIBSATURN_REF: 7abce4a0a669302890396fa449712a82075b10e0
 
 jobs:
   rng_audit:

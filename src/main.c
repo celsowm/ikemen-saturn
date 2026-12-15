@@ -14,6 +14,7 @@
 #include "saturn/render2d.h"
 #include "saturn/surface.h"
 #include "saturn/texture.h"
+#include "saturn/texture_cache.h"
 #include "saturn/time.h"
 #include "saturn/vdp2.h"
 #include "saturn/vdp2_color_calc.h"
@@ -56,15 +57,6 @@
     ((IK_MAX_SPRITE_SOURCE_BYTES > IK_ASSET_LOAD_CHUNK_BYTES) ? \
          IK_MAX_SPRITE_SOURCE_BYTES : IK_ASSET_LOAD_CHUNK_BYTES)
 
-typedef struct ik_frame_texture_cache_entry {
-    uint16_t sprite_index;
-    uint32_t last_use;
-    uint32_t pin_epoch;
-    sat_texture_t texture;
-    uint8_t asset_slot;
-    uint8_t used;
-} ik_frame_texture_cache_entry_t;
-
 typedef struct ik_afterimage_snapshot {
     ik_frame_t frame;
     int16_t x;
@@ -104,10 +96,10 @@ typedef struct ik_effect_instance {
     uint8_t active;
 } ik_effect_instance_t;
 
-static ik_frame_texture_cache_entry_t
-    g_frame_cache[IK_FRAME_TEXTURE_CACHE_SIZE];
-static uint32_t g_frame_cache_clock;
-static uint32_t g_frame_cache_epoch;
+static sat_texture_cache_slot_t g_frame_cache_slots[IK_FRAME_TEXTURE_CACHE_SIZE];
+static sat_texture_cache_t g_frame_cache;
+/* Stable symbol for debugger/emulator telemetry. */
+static sat_texture_cache_stats_t g_frame_cache_stats;
 static ik_asset_store_t g_asset_store;
 static ik_sprite_prefetch_t g_prefetch[2];
 static ik_effect_instance_t g_effect_instances[IK_EFFECT_INSTANCE_COUNT];
@@ -222,9 +214,9 @@ static void stage_scroll_for_fight(const ik_fight_t* fight) {
 }
 
 static void fighters_init(void) {
-    for (uint32_t i = 0u; i < IK_FRAME_TEXTURE_CACHE_SIZE; ++i) {
-        g_frame_cache[i] = (ik_frame_texture_cache_entry_t){0};
-    }
+    sat_example_must(sat_texture_cache_init(
+        &g_frame_cache, g_frame_cache_slots, IK_FRAME_TEXTURE_CACHE_SIZE,
+        IK_ASSET_SLOT_FIGHTFX, IK_EFFECT_TEXTURE_CACHE_LIMIT));
     for (uint32_t i = 0u; i < 2u; ++i) {
         g_prefetch[i] = (ik_sprite_prefetch_t){0};
     }
@@ -240,8 +232,6 @@ static void fighters_init(void) {
             g_afterimages[p][i] = (ik_afterimage_snapshot_t){0};
         }
     }
-    g_frame_cache_clock = 0u;
-    g_frame_cache_epoch = 0u;
 }
 
 static const ik_frame_t* current_frame(
@@ -289,89 +279,29 @@ static int resolve_visual_frame(
         out);
 }
 
-static int texture_cache_contains(uint8_t asset_slot, uint16_t sprite_index) {
-    for (uint32_t i = 0u; i < IK_FRAME_TEXTURE_CACHE_SIZE; ++i) {
-        const ik_frame_texture_cache_entry_t* e = &g_frame_cache[i];
-        if (e->used && e->asset_slot == asset_slot &&
-            e->sprite_index == sprite_index) {
-            return 1;
-        }
-    }
-    return 0;
+static sat_texture_cache_key_t sprite_cache_key(uint8_t asset_slot,
+                                                 uint16_t sprite_index) {
+    return (sat_texture_cache_key_t){.id = sprite_index, .revision = 0u,
+                                    .group = asset_slot};
 }
 
-/* KFM now needs more than LibSaturn's 64 logical texture slots when all
- * actions are generated. Packed SFF sprite payloads live in the mandatory
- * 4 MiB RAM cartridge, not in the executable. A cache miss copies only that
- * sprite into aligned WRAM-L staging, decodes it, and uploads the result to
- * VDP1. Both fighters' current frames are pinned before any VDP1 command is
- * emitted, so an LRU eviction can never invalidate a current-frame texture. */
-static sat_result_t frame_texture_resolve(uint32_t player,
-                                          const ik_frame_t* frame,
-                                          uint32_t epoch,
-                                          sat_texture_t* out_texture) {
-    if (player >= 2u || !frame || !out_texture) return SAT_ERR_INVALID_ARG;
+static int texture_cache_contains(uint8_t asset_slot, uint16_t sprite_index) {
+    return sat_texture_cache_contains(&g_frame_cache,
+        sprite_cache_key(asset_slot, sprite_index));
+}
+
+typedef struct ik_frame_load_context {
+    uint32_t player;
+    const ik_frame_t* frame;
+} ik_frame_load_context_t;
+
+/* Only a cache miss reads the cart and decodes a sprite. Palette ownership
+ * and variable-sized VRAM allocation remain with the logical texture API. */
+static sat_result_t load_fighter_texture(void* context, sat_texture_t* out_texture) {
+    const ik_frame_load_context_t* load = context;
+    const uint32_t player = load->player;
+    const ik_frame_t* frame = load->frame;
     const ik_character_runtime_t* character = &g_characters[player];
-
-    ++g_frame_cache_clock;
-    if (g_frame_cache_clock == 0u) g_frame_cache_clock = 1u;
-
-    for (uint32_t i = 0u; i < IK_FRAME_TEXTURE_CACHE_SIZE; ++i) {
-        ik_frame_texture_cache_entry_t* e = &g_frame_cache[i];
-        if (e->used &&
-            e->asset_slot == character->asset_slot &&
-            e->sprite_index == frame->sprite_index) {
-            e->last_use = g_frame_cache_clock;
-            e->pin_epoch = epoch;
-            *out_texture = e->texture;
-            return SAT_OK;
-        }
-    }
-
-    uint32_t victim = IK_FRAME_TEXTURE_CACHE_SIZE;
-    uint32_t oldest = 0xFFFFFFFFu;
-    uint32_t effect_entries = 0u;
-    for (uint32_t i = 0u; i < IK_FRAME_TEXTURE_CACHE_SIZE; ++i) {
-        const ik_frame_texture_cache_entry_t* e = &g_frame_cache[i];
-        if (e->used && e->asset_slot == IK_ASSET_SLOT_FIGHTFX) {
-            ++effect_entries;
-        }
-    }
-
-    if (effect_entries >= IK_EFFECT_TEXTURE_CACHE_LIMIT) {
-        for (uint32_t i = 0u; i < IK_FRAME_TEXTURE_CACHE_SIZE; ++i) {
-            ik_frame_texture_cache_entry_t* e = &g_frame_cache[i];
-            if (e->used && e->asset_slot == IK_ASSET_SLOT_FIGHTFX &&
-                e->pin_epoch != epoch && e->last_use < oldest) {
-                oldest = e->last_use;
-                victim = i;
-            }
-        }
-    }
-
-    if (victim >= IK_FRAME_TEXTURE_CACHE_SIZE) {
-        oldest = 0xFFFFFFFFu;
-        for (uint32_t i = 0u; i < IK_FRAME_TEXTURE_CACHE_SIZE; ++i) {
-            ik_frame_texture_cache_entry_t* e = &g_frame_cache[i];
-            if (!e->used) {
-                victim = i;
-                break;
-            }
-            if (e->pin_epoch != epoch && e->last_use < oldest) {
-                oldest = e->last_use;
-                victim = i;
-            }
-        }
-    }
-    if (victim >= IK_FRAME_TEXTURE_CACHE_SIZE) return SAT_ERR_BUSY;
-
-    ik_frame_texture_cache_entry_t* e = &g_frame_cache[victim];
-    if (e->used) {
-        sat_result_t st = sat_texture_destroy(e->texture);
-        if (st != SAT_OK) return st;
-        *e = (ik_frame_texture_cache_entry_t){0};
-    }
-
     if (frame->sprite_index >= character->sprite_count) {
         return SAT_ERR_INVALID_ARG;
     }
@@ -411,19 +341,21 @@ static sat_result_t frame_texture_resolve(uint32_t player,
         character->palette, 256u);
     if (st != SAT_OK) return st;
 
-    sat_texture_t tex = {0u, 0u};
-    st = sat_texture_create_from_surface(
-        &tex, &surface, SAT_TEXTURE_UPLOAD_ONLY);
-    if (st != SAT_OK) return st;
+    return sat_texture_create_from_surface(
+        out_texture, &surface, SAT_TEXTURE_UPLOAD_ONLY);
+}
 
-    e->used = 1u;
-    e->asset_slot = character->asset_slot;
-    e->sprite_index = frame->sprite_index;
-    e->last_use = g_frame_cache_clock;
-    e->pin_epoch = epoch;
-    e->texture = tex;
-    *out_texture = tex;
-    return SAT_OK;
+static sat_result_t frame_texture_resolve(uint32_t player,
+                                          const ik_frame_t* frame,
+                                          sat_texture_t* out_texture) {
+    if (player >= 2u || !frame || !out_texture ||
+        frame->sprite_index >= g_characters[player].sprite_count)
+        return SAT_ERR_INVALID_ARG;
+    ik_frame_load_context_t context = {player, frame};
+    const sat_result_t st = sat_texture_cache_acquire(&g_frame_cache,
+        sprite_cache_key(g_characters[player].asset_slot, frame->sprite_index),
+        load_fighter_texture, &context, out_texture);
+    return st;
 }
 
 static void prefetch_mark_done(
@@ -515,71 +447,8 @@ static sat_result_t prefetch_next_frame(
     return SAT_OK;
 }
 
-static sat_result_t effect_texture_resolve(const ik_frame_t* frame,
-                                           uint32_t epoch,
-                                           sat_texture_t* out_texture) {
-    if (!frame || !out_texture ||
-        frame->sprite_index >= FIGHTFX_SPRITE_COUNT) {
-        return SAT_ERR_INVALID_ARG;
-    }
-
-    ++g_frame_cache_clock;
-    if (g_frame_cache_clock == 0u) g_frame_cache_clock = 1u;
-
-    for (uint32_t i = 0u; i < IK_FRAME_TEXTURE_CACHE_SIZE; ++i) {
-        ik_frame_texture_cache_entry_t* e = &g_frame_cache[i];
-        if (e->used && e->asset_slot == IK_ASSET_SLOT_FIGHTFX &&
-            e->sprite_index == frame->sprite_index) {
-            e->last_use = g_frame_cache_clock;
-            e->pin_epoch = epoch;
-            *out_texture = e->texture;
-            return SAT_OK;
-        }
-    }
-
-    uint32_t victim = IK_FRAME_TEXTURE_CACHE_SIZE;
-    uint32_t oldest = 0xFFFFFFFFu;
-    uint32_t effect_entries = 0u;
-    for (uint32_t i = 0u; i < IK_FRAME_TEXTURE_CACHE_SIZE; ++i) {
-        const ik_frame_texture_cache_entry_t* e = &g_frame_cache[i];
-        if (e->used && e->asset_slot == IK_ASSET_SLOT_FIGHTFX) {
-            ++effect_entries;
-        }
-    }
-
-    if (effect_entries >= IK_EFFECT_TEXTURE_CACHE_LIMIT) {
-        for (uint32_t i = 0u; i < IK_FRAME_TEXTURE_CACHE_SIZE; ++i) {
-            ik_frame_texture_cache_entry_t* e = &g_frame_cache[i];
-            if (e->used && e->asset_slot == IK_ASSET_SLOT_FIGHTFX &&
-                e->pin_epoch != epoch && e->last_use < oldest) {
-                oldest = e->last_use;
-                victim = i;
-            }
-        }
-    }
-
-    if (victim >= IK_FRAME_TEXTURE_CACHE_SIZE) {
-        oldest = 0xFFFFFFFFu;
-        for (uint32_t i = 0u; i < IK_FRAME_TEXTURE_CACHE_SIZE; ++i) {
-            ik_frame_texture_cache_entry_t* e = &g_frame_cache[i];
-            if (!e->used) {
-                victim = i;
-                break;
-            }
-            if (e->pin_epoch != epoch && e->last_use < oldest) {
-                oldest = e->last_use;
-                victim = i;
-            }
-        }
-    }
-    if (victim >= IK_FRAME_TEXTURE_CACHE_SIZE) return SAT_ERR_BUSY;
-
-    ik_frame_texture_cache_entry_t* e = &g_frame_cache[victim];
-    if (e->used) {
-        SAT_TRY(sat_texture_destroy(e->texture));
-        *e = (ik_frame_texture_cache_entry_t){0};
-    }
-
+static sat_result_t load_effect_texture(void* context, sat_texture_t* out_texture) {
+    const ik_frame_t* frame = context;
     const ik_sprite_source_t* source =
         &fightfx_sprites[frame->sprite_index];
     if (source->data_size > sizeof(g_asset_io_scratch) ||
@@ -604,18 +473,17 @@ static sat_result_t effect_texture_resolve(const ik_frame_t* frame,
         frame->w, frame->h, frame->w, SAT_PIXEL_INDEX8,
         fightfx_palettes[source->palette_index], 256u));
 
-    sat_texture_t texture = {0u, 0u};
-    SAT_TRY(sat_texture_create_from_surface(
-        &texture, &surface, SAT_TEXTURE_UPLOAD_ONLY));
+    return sat_texture_create_from_surface(
+        out_texture, &surface, SAT_TEXTURE_UPLOAD_ONLY);
+}
 
-    e->used = 1u;
-    e->asset_slot = IK_ASSET_SLOT_FIGHTFX;
-    e->sprite_index = frame->sprite_index;
-    e->last_use = g_frame_cache_clock;
-    e->pin_epoch = epoch;
-    e->texture = texture;
-    *out_texture = texture;
-    return SAT_OK;
+static sat_result_t effect_texture_resolve(const ik_frame_t* frame,
+                                           sat_texture_t* out_texture) {
+    if (!frame || !out_texture || frame->sprite_index >= FIGHTFX_SPRITE_COUNT)
+        return SAT_ERR_INVALID_ARG;
+    return sat_texture_cache_acquire(&g_frame_cache,
+        sprite_cache_key(IK_ASSET_SLOT_FIGHTFX, frame->sprite_index),
+        load_effect_texture, (void*)frame, out_texture);
 }
 
 static void spawn_effect_events(const ik_fight_t* fight) {
@@ -666,7 +534,7 @@ static void draw_effects(void) {
 
         sat_texture_t texture = {0u, 0u};
         sat_example_must(effect_texture_resolve(
-            frame, g_frame_cache_epoch, &texture));
+            frame, &texture));
 
         int16_t dx = 0;
         int16_t dy = 0;
@@ -757,7 +625,7 @@ static void draw_afterimages(
 
         sat_texture_t texture = {0u, 0u};
         sat_example_must(frame_texture_resolve(
-            player, snap_frame, g_frame_cache_epoch, &texture));
+            player, snap_frame, &texture));
 
         int16_t dx = 0;
         int16_t dy = 0;
@@ -1038,8 +906,7 @@ typedef struct ik_combat_render_item {
 static void draw_combat_entities(const ik_fight_t* fight) {
     if (!fight) return;
 
-    ++g_frame_cache_epoch;
-    if (g_frame_cache_epoch == 0u) ++g_frame_cache_epoch;
+    sat_example_must(sat_texture_cache_begin_frame(&g_frame_cache));
 
     ik_combat_render_item_t items[IK_ENTITY_CAPACITY];
     uint8_t item_count = 0u;
@@ -1074,7 +941,7 @@ static void draw_combat_entities(const ik_fight_t* fight) {
 
         sat_texture_t texture = {0u, 0u};
         sat_example_must(frame_texture_resolve(
-            player, frame, g_frame_cache_epoch, &texture));
+            player, frame, &texture));
         sat_example_must(prefetch_next_frame(
             player, &fight->fighters[player], frame));
 
@@ -1113,7 +980,7 @@ static void draw_combat_entities(const ik_fight_t* fight) {
 
         sat_texture_t texture = {0u, 0u};
         sat_example_must(frame_texture_resolve(
-            player, frame, g_frame_cache_epoch, &texture));
+            player, frame, &texture));
 
         ik_combat_render_item_t* item = &items[item_count++];
         item->frame = frame;
@@ -1338,6 +1205,7 @@ int main(void) {
         stage_scroll_for_fight(&g_fight);
         draw_combat_entities(&g_fight);
         draw_effects();
+        sat_example_must(sat_texture_cache_stats(&g_frame_cache, &g_frame_cache_stats));
         draw_bars(&g_fight);
 
         sat_example_must(sat_app_frame_end());
